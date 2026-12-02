@@ -1,0 +1,486 @@
+/* =====================================================================
+   LineGripPID_Fast.nxc - PID line follower (adaptive speed) + DOWNWARD
+   ultrasonic pickup
+   + transport + release on the WHITE PAPER drop box
+   NXT brick, NXC (BricxCC)
+
+   The ultrasonic sits in the middle, above the jaws, FACING DOWN.
+   On the floor it reads the floor distance (e.g. 12 cm). When the cube
+   passes underneath, the reading drops (top of cube is closer), so the
+   cube is between the jaws -> stop and grip. No scan, no approach.
+
+   Ports
+     Left light : IN_3   on the RIGHT edge of the line ("Left at 50/50")
+     Right light: IN_1   right of the left sensor, catches sharp right turns
+     Ultrasonic : IN_4   middle, above the jaws, facing DOWN
+     Drive      : OUT_C (left), OUT_B (right)
+     Gripper    : OUT_A
+
+   Stages
+     0 CALIBRATE  black / floor / paper for both light sensors, then the
+                  ultrasonic floor distance (orange button)
+     1 OPEN       open gripper
+     2 FOLLOW     PID follow until the ultrasonic reads DROP_CM closer
+                  than the floor, US_COUNT readings in a row
+     3 NUDGE      optional small move to centre the cube (NUDGE_DEG)
+     4 GRIP       close gripper and hold
+     5 FIND LINE  safety check, then TRANSPORT
+     6 TRANSPORT  PID follow until a sensor sees the white PAPER box
+     7 RELEASE    drive PAPER_IN_DEG into the box, open gripper, reverse
+   ===================================================================== */
+
+// ---------------- Ports ----------------------------------------------
+#define LEFT_MOTOR   OUT_C
+#define RIGHT_MOTOR  OUT_B
+#define GRIP_MOTOR   OUT_A
+
+#define LEFT_LIGHT   IN_3
+#define RIGHT_LIGHT  IN_1
+#define US_PORT      IN_4
+
+// ---------------- PID line following ---------------------------------
+#define KP           60      // 0.90   (gains are x100, integer maths)
+#define KI            0      // 0.01
+#define KD          600      // 3.00
+#define TARGET       50      // 50 % = left sensor half on the line edge
+#define I_LIMIT    2000      // limit for sum(error)
+#define BASE_FOLLOW  100      // speed while following to the cube
+#define BASE_CARRY   90      // speed while carrying the cube
+#define MAX_POWER    100
+#define MIN_POWER   -70      // inner wheel may reverse on tight curves
+#define LOOP_MS      4
+#define SLOW_PCT     120      // slow down on curves: 0 = off, higher = slower
+#define MIN_BASE     35      // never drive slower than this while following
+
+// ---------------- Sharp right corner (your original move) ------------
+#define CORNER_POWER 90
+#define CORNER_MS   380
+#define ACTION_PAUSE 10
+
+// ---------------- Pickup (downward ultrasonic) ----------------------
+#define DROP_CM       7      // cube when ultrasonic reads <= this (cm)
+#define US_COUNT      2      // readings in a row before it counts as cube
+#define NUDGE_DEG    40      // CREEP after detection, wheel deg (~2 cm)
+                             // (+ forward, - backward, 0 = none)
+#define NUDGE_POWER  20
+#define TURN_POWER   15      // turning speed when searching for the line
+#define FIND_LINE_MS 1500    // search time each way if line not found
+
+// ---------------- Gripper (Motor A) ----------------------------------
+#define GRIP_POWER   75
+#define GRIP_MS    2000      // ms the gripper motor runs
+#define GRIP_CLOSE    -1      // 1: OnFwd closes.  -1: OnFwd opens (flip if wrong)
+
+// ---------------- Transport / release --------------------------------
+#define PAPER_MIN     4      // paper must read at least this much above floor
+#define PAPER_COUNT   2      // loops in a row on paper before stopping
+#define PAPER_IN_DEG 40      // drive this far into the box before release
+#define PAPER_POWER  25
+#define DROP_TIME 120000     // backup only: release if paper never seen (ms)
+#define BACK_DEG    180
+#define BACK_POWER   30
+
+
+// ---------------- Globals --------------------------------------------
+int blackLeft;
+int whiteLeft;
+int blackRight;
+int whiteRight;
+int paperLeft;
+int paperRight;
+int paperThL;            // threshold: above this = paper (left sensor)
+int paperThR;            // threshold: above this = paper (right sensor)
+int floorUS;             // ultrasonic reading on the empty floor (cm)
+int cubeTh;              // below this = cube under the sensor
+int rawLeft;             // last raw readings, set by FollowStep()
+int rawRight;
+
+int  leftPos;            // last left reading, 0 (black) .. 100 (white)
+long lastError = 0;
+long integral  = 0;
+
+long errSum   = 0;       // for the average error shown at the end
+long errCount = 0;
+
+
+// ---------------- Helpers --------------------------------------------
+
+// Wait for orange button press and release
+void WaitOrange()
+{
+    while (ButtonPressed(BTNCENTER, false))
+        Wait(20);
+
+    while (!ButtonPressed(BTNCENTER, false))
+        Wait(20);
+
+    while (ButtonPressed(BTNCENTER, false))
+        Wait(20);
+
+    Wait(150);
+}
+
+void StopDrive()
+{
+    Off(OUT_BC);          // brake
+}
+
+// Straight line with both wheels synchronised (no drifting to one side).
+// power > 0 forward, power < 0 backward.
+void DriveStraight(int power)
+{
+    if (power >= 0) OnFwdSync(OUT_BC, power, 0);
+    else            OnRevSync(OUT_BC, -power, 0);
+}
+
+void Show(string stage)
+{
+    ClearScreen();
+    TextOut(0, LCD_LINE1, stage);
+}
+
+// Scale a reading to 0 % (black) ... 100 % (white)
+int Norm(int raw, int black, int white)
+{
+    int p;
+
+    p = (raw - black) * 100 / (white - black);
+    if (p < 0)   p = 0;
+    if (p > 100) p = 100;
+    return p;
+}
+
+/* steer: 0 straight, +50 = left wheel stopped (pivot left),
+   +100 = spin left, negative = right.                             */
+void Drive(int steer, int power)
+{
+    int l = power;
+    int r = power;
+
+    if (steer > 100)  steer = 100;
+    if (steer < -100) steer = -100;
+    if (steer > 0) l = power - (power * steer) / 50;   // slow/reverse left
+    if (steer < 0) r = power + (power * steer) / 50;   // slow/reverse right
+    OnFwd(LEFT_MOTOR, l);
+    OnFwd(RIGHT_MOTOR, r);
+}
+
+void Gripper(int dir)    // dir: 1 = close, -1 = open
+{
+    OnFwd(GRIP_MOTOR, dir * GRIP_CLOSE * GRIP_POWER);
+    Wait(GRIP_MS);
+    if (dir == 1) Off(GRIP_MOTOR);    // brake = keep holding the cube
+    else          Float(GRIP_MOTOR);  // coast when open
+}
+
+
+// ---------------- Calibration ----------------------------------------
+
+int CalRead(string prompt, byte port)
+{
+    ClearScreen();
+    TextOut(0, LCD_LINE1, prompt);
+    TextOut(0, LCD_LINE3, "Press orange");
+    WaitOrange();
+    return Sensor(port);
+}
+
+// Ultrasonic floor distance: average of 10 readings, ignoring 255
+int CalFloorUS()
+{
+    int i, r, n = 0;
+    long sum = 0;
+
+    ClearScreen();
+    TextOut(0, LCD_LINE1, "US: EMPTY FLOOR");
+    TextOut(0, LCD_LINE2, "(no cube under)");
+    TextOut(0, LCD_LINE3, "Press orange");
+    WaitOrange();
+    for (i = 0; i < 10; i++)
+    {
+        r = SensorUS(US_PORT);
+        if (r < 255) { sum += r; n++; }
+        Wait(50);
+    }
+    if (n == 0) return 255;
+    return sum / n;
+}
+
+void Calibrate()
+{
+    bool ok = false;
+
+    while (!ok)
+    {
+        blackLeft  = CalRead("LEFT: BLACK",  LEFT_LIGHT);
+        whiteLeft  = CalRead("LEFT: FLOOR",  LEFT_LIGHT);
+        blackRight = CalRead("RIGHT: BLACK", RIGHT_LIGHT);
+        whiteRight = CalRead("RIGHT: FLOOR", RIGHT_LIGHT);
+        paperLeft  = CalRead("LEFT: PAPER",  LEFT_LIGHT);
+        paperRight = CalRead("RIGHT: PAPER", RIGHT_LIGHT);
+
+        // halfway between floor and paper
+        paperThL = (whiteLeft  + paperLeft)  / 2;
+        paperThR = (whiteRight + paperRight) / 2;
+
+        floorUS = CalFloorUS();
+        cubeTh  = DROP_CM;
+
+        ClearScreen();
+        TextOut(0, LCD_LINE1, "LEFT B/W/P:");
+        NumOut(0,  LCD_LINE2, blackLeft);
+        NumOut(30, LCD_LINE2, whiteLeft);
+        NumOut(60, LCD_LINE2, paperLeft);
+        TextOut(0, LCD_LINE3, "RIGHT B/W/P:");
+        NumOut(0,  LCD_LINE4, blackRight);
+        NumOut(30, LCD_LINE4, whiteRight);
+        NumOut(60, LCD_LINE4, paperRight);
+        TextOut(0, LCD_LINE5, "US floor/cube<");
+        NumOut(0,  LCD_LINE6, floorUS);
+        NumOut(50, LCD_LINE6, cubeTh);
+
+        if (blackLeft == whiteLeft || blackRight == whiteRight)
+        {
+            TextOut(0, LCD_LINE8, "RECALIBRATE");
+        }
+        else if (floorUS >= 255 || cubeTh < 3)
+        {
+            TextOut(0, LCD_LINE8, "US BAD-RAISE IT");   // too close / no echo
+        }
+        else if (paperLeft < whiteLeft + PAPER_MIN &&
+                 paperRight < whiteRight + PAPER_MIN)
+        {
+            TextOut(0, LCD_LINE8, "PAPER=FLOOR!");   // paper not brighter
+        }
+        else
+        {
+            ok = true;
+            TextOut(0, LCD_LINE8, "Press orange");
+        }
+        WaitOrange();
+    }
+}
+
+
+// ---------------- PID line follower: ONE pass ------------------------
+
+void ResetPID()
+{
+    integral  = 0;
+    lastError = TARGET - Norm(Sensor(LEFT_LIGHT), blackLeft, whiteLeft);
+}
+
+void FollowStep(int base)
+{
+    int  rightPos;
+    long error;
+    long steering;
+    long leftPower;
+    long rightPower;
+    long b;
+
+    rawLeft  = Sensor(LEFT_LIGHT);
+    rawRight = Sensor(RIGHT_LIGHT);
+    leftPos  = Norm(rawLeft,  blackLeft,  whiteLeft);
+    rightPos = Norm(rawRight, blackRight, whiteRight);
+
+    // SHARP RIGHT CORNER: right sensor on black -> same move as your
+    // original code (pivot right 800 ms), then restart the PID.
+    if (rightPos < 50)
+    {
+        OnFwd(LEFT_MOTOR, CORNER_POWER);
+        Off(RIGHT_MOTOR);
+        Wait(CORNER_MS);
+        StopDrive();
+        Wait(ACTION_PAUSE);
+        ResetPID();
+        return;
+    }
+
+    // PID on the left sensor
+    error = TARGET - leftPos;
+
+    integral += error;
+    if (integral >  I_LIMIT) integral =  I_LIMIT;
+    if (integral < -I_LIMIT) integral = -I_LIMIT;
+
+    steering  = (KP * error + KI * integral + KD * (error - lastError)) / 100;
+    lastError = error;
+
+    // average error for the DONE screen
+    if (error < 0) errSum -= error;
+    else           errSum += error;
+    errCount++;
+
+    // ADAPTIVE SPEED: bigger error (curve) -> lower speed
+    b = base - (abs(error) * SLOW_PCT) / 100;
+    if (b < MIN_BASE) b = MIN_BASE;
+
+    leftPower  = b + steering;
+    rightPower = b - steering;
+
+    if (leftPower  > MAX_POWER) leftPower  = MAX_POWER;
+    if (leftPower  < MIN_POWER) leftPower  = MIN_POWER;
+    if (rightPower > MAX_POWER) rightPower = MAX_POWER;
+    if (rightPower < MIN_POWER) rightPower = MIN_POWER;
+
+    OnFwd(LEFT_MOTOR,  leftPower);
+    OnFwd(RIGHT_MOTOR, rightPower);
+
+    Wait(LOOP_MS);
+}
+
+
+// ---------------- Movement helpers ----------------------------------
+// Drive straight forward (power > 0) or back (power < 0) a number of
+// wheel degrees, measured on the right motor.
+void Straight(int power, long deg)
+{
+    long c0;
+    c0 = MotorRotationCount(RIGHT_MOTOR);
+    DriveStraight(power);
+    while (abs(MotorRotationCount(RIGHT_MOTOR) - c0) < deg)
+        Wait(5);
+    StopDrive();
+    Wait(100);
+}
+
+// If the left sensor is not near the line, look left then right for it.
+void FindLine()
+{
+    long t0;
+    int  p;
+
+    p = Norm(Sensor(LEFT_LIGHT), blackLeft, whiteLeft);
+    if (p < 80) return;                             // already near the edge
+
+    Show("FIND LINE");
+    t0 = CurrentTick();
+    Drive(100, TURN_POWER);                         // look left
+    while (CurrentTick() - t0 < FIND_LINE_MS)
+    {
+        if (Norm(Sensor(LEFT_LIGHT), blackLeft, whiteLeft) < 60) break;
+        Wait(10);
+    }
+    StopDrive();
+    if (Norm(Sensor(LEFT_LIGHT), blackLeft, whiteLeft) < 60) return;
+
+    t0 = CurrentTick();
+    Drive(-100, TURN_POWER);                        // look right
+    while (CurrentTick() - t0 < 2 * FIND_LINE_MS)
+    {
+        if (Norm(Sensor(LEFT_LIGHT), blackLeft, whiteLeft) < 60) break;
+        Wait(10);
+    }
+    StopDrive();
+    Wait(100);
+}
+
+
+// ---------------- Main -----------------------------------------------
+task main()
+{
+    unsigned long tRun;
+    unsigned long tStart;
+    unsigned long tTrans;
+    int usCount;
+    int us;
+    int paperSeen;
+
+    SetSensorLight(LEFT_LIGHT);        // light sensors with LED on
+    SetSensorLight(RIGHT_LIGHT);
+    SetSensorLowspeed(US_PORT);        // ultrasonic
+    StopDrive();
+    Wait(500);
+
+    // ---- 0 CALIBRATE
+    Calibrate();
+
+    ClearScreen();
+    TextOut(0, LCD_LINE1, "READY TO START");
+    TextOut(0, LCD_LINE3, "Left at 50/50");
+    TextOut(0, LCD_LINE5, "Press orange");
+    WaitOrange();
+
+    tRun = CurrentTick();
+
+    // ---- 1 OPEN gripper
+    Show("OPEN");
+    Gripper(-1);
+
+    // ---- 2 FOLLOW until the cube is under the downward ultrasonic
+    Show("FOLLOW");
+    ResetPID();
+    usCount = 0;
+    while (usCount < US_COUNT)
+    {
+        FollowStep(BASE_FOLLOW);
+        us = SensorUS(US_PORT);
+        if (us <= cubeTh) usCount++;          // closer than floor = cube top
+        else              usCount = 0;        // floor or 255 (no echo)
+    }
+    StopDrive();
+    NumOut(0, LCD_LINE3, us);                 // reading when it stopped
+    Wait(200);
+
+    // ---- 3 CREEP a little so the cube is well between the jaws
+    Show("CREEP");
+    if (NUDGE_DEG > 0) Straight(NUDGE_POWER, NUDGE_DEG);
+    if (NUDGE_DEG < 0) Straight(-NUDGE_POWER, -NUDGE_DEG);
+
+    // ---- 4 GRIP
+    Show("GRIP");
+    Gripper(1);
+    Wait(300);
+
+    // ---- 5 make sure it is on the line before transport
+    FindLine();
+
+    // ---- 6 TRANSPORT
+    Show("TRANSPORT");
+    ResetPID();
+    tStart = CurrentTick();
+    paperSeen = 0;
+    while (true)
+    {
+        FollowStep(BASE_CARRY);
+
+        // either sensor brighter than the floor = white paper drop box
+        if (rawLeft > paperThL || rawRight > paperThR)
+        {
+            paperSeen++;
+            if (paperSeen >= PAPER_COUNT) break;   // several loops in a row
+        }
+        else
+        {
+            paperSeen = 0;
+        }
+
+        if (CurrentTick() - tStart > DROP_TIME)    // backup
+        {
+            break;
+        }
+    }
+    StopDrive();
+    tTrans = CurrentTick() - tStart;               // transport time (ms)
+
+    // drive a little further so the cube is well inside the box
+    Straight(PAPER_POWER, PAPER_IN_DEG);
+
+    // ---- 7 RELEASE + back away
+    Show("RELEASE");
+    Gripper(-1);
+    Wait(300);
+    Straight(-BACK_POWER, BACK_DEG);
+
+    // ---- DONE
+    Show("DONE");
+    TextOut(0, LCD_LINE2, "Transport ms:");
+    NumOut(0, LCD_LINE3, tTrans);                  // use this to set DROP_TIME
+    TextOut(0, LCD_LINE4, "Total ms:");
+    NumOut(0, LCD_LINE5, CurrentTick() - tRun);
+    TextOut(0, LCD_LINE6, "Avg error %:");
+    if (errCount > 0) NumOut(78, LCD_LINE6, errSum / errCount);
+    TextOut(0, LCD_LINE8, "Orange = exit");
+    WaitOrange();
+}
