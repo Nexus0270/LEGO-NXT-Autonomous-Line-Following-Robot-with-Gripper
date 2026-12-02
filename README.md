@@ -14,7 +14,8 @@ Developed for **RCB4813/RBB4813 – Robotics and Automation, September 2026**.
 
 ## Demonstration
 
-[**Watch the official presentation-day demonstration (MP4)**](NXTRobot_RunVideo.mp4)
+[**Watch the official presentation-day demonstration (MP4)**](https://github.com/Nexus0270/LEGO-NXT-Autonomous-Line-Following-Robot-with-Gripper/issues/1#issue-6736611424)
+
 
 ## Robot Specifications
 
